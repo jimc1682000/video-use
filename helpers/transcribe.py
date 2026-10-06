@@ -33,7 +33,14 @@ import requests
 SCRIBE_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 
 
-def load_api_key() -> str:
+def use_local_asr() -> bool:
+    """VIDEO_USE_ASR=local swaps Scribe for helpers/local_asr.py (no upload, no API key)."""
+    return os.environ.get("VIDEO_USE_ASR", "").lower() == "local"
+
+
+def load_api_key() -> str | None:
+    if use_local_asr():
+        return None  # local backend needs no key
     for candidate in [Path(__file__).resolve().parent.parent / ".env", Path(".env")]:
         if candidate.exists():
             for line in candidate.read_text().splitlines():
@@ -172,10 +179,16 @@ def transcribe_one(
                    if n_tracks > 1 else "Check the source audio.")
             )
 
-        size_mb = audio.stat().st_size / (1024 * 1024)
-        if verbose:
-            print(f"  uploading {video.stem}.wav ({size_mb:.1f} MB)", flush=True)
-        payload = call_scribe(audio, api_key, language, num_speakers)
+        if use_local_asr():
+            from local_asr import transcribe_local
+            if verbose:
+                print(f"  transcribing {video.stem}.wav locally", flush=True)
+            payload = transcribe_local(audio, language)
+        else:
+            size_mb = audio.stat().st_size / (1024 * 1024)
+            if verbose:
+                print(f"  uploading {video.stem}.wav ({size_mb:.1f} MB)", flush=True)
+            payload = call_scribe(audio, api_key, language, num_speakers)
 
     out_path.write_text(json.dumps(payload, indent=2))
     dt = time.time() - t0
