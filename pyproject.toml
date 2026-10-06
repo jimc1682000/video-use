@@ -14,7 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 animations = ["manim"]
-local-asr = ["mlx-whisper", "mlx-audio", "silero-vad"]
+local-asr = ["mlx-whisper", "mlx-audio", "silero-vad", "opencc-python-reimplemented"]
 
 [build-system]
 requires = ["setuptools>=61.0"]

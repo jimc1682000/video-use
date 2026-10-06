@@ -23,6 +23,9 @@ from pathlib import Path
 
 DEFAULT_PROMPT = "嗯，那個，就是，呃，然後……對啊，喔。欸，我覺得，啊，就是說，嗯。"
 GAP_MIN_S = 0.15
+SR = 16000
+CHUNK_S = 60.0  # qwen3 window; ~4 GB peak at this size
+CHUNK_PAD_S = 0.2
 SPEAKER = "speaker_0"
 
 
@@ -42,23 +45,74 @@ def _whisper(wav: Path, language: str | None) -> list[dict]:
             for s in r["segments"] for w in s.get("words", []) if w["word"].strip()]
 
 
-def _qwen3(wav: Path, language: str | None) -> list[dict]:
+def _chunks(speech: list[dict], total_s: float) -> list[tuple[float, float]]:
+    """Group VAD speech into windows of at most CHUNK_S, cutting only in silence
+    (or hard-splitting a single speech run longer than CHUNK_S)."""
+    out, cur = [], None
+    for seg in speech:
+        a, b = seg["start"], seg["end"]
+        if cur and b - cur[0] <= CHUNK_S:
+            cur[1] = b
+            continue
+        if cur:
+            out.append(tuple(cur))
+        while b - a > CHUNK_S:
+            out.append((a, a + CHUNK_S))
+            a += CHUNK_S
+        cur = [a, b]
+    if cur:
+        out.append(tuple(cur))
+    return [(max(0.0, a - CHUNK_PAD_S), min(total_s, b + CHUNK_PAD_S)) for a, b in out]
+
+
+def _qwen3(audio, speech: list[dict], language: str | None) -> list[dict]:
+    """Qwen3-ASR + forced aligner on <=CHUNK_S windows: a whole long file in one
+    generate() call exhausts memory within seconds."""
+    import mlx.core as mx
     from mlx_audio.stt.utils import load_model
 
     asr = load_model(os.environ["VIDEO_USE_ASR_MODEL"])
     aligner = load_model(os.environ["VIDEO_USE_ASR_ALIGNER"])
-    lang = "Chinese" if (language or "zh").startswith("zh") else "English"
-    text = asr.generate(str(wav), language=lang).text
-    al = aligner.generate(str(wav), text=text, language=lang)
-    return [{"text": s["text"], "start": float(s["start"]), "end": float(s["end"])}
-            for s in al.segments if s["text"].strip()]
+    zh = (language or "zh").startswith("zh")
+    lang = "Chinese" if zh else "English"
+    to_tw = None
+    if zh:
+        import opencc
+        to_tw = opencc.OpenCC("s2tw").convert  # Qwen3 emits simplified; char-level only (s2twp rewrites vocabulary), align on the converted text
+    words = []
+    for a, b in _chunks(speech, len(audio) / SR):
+        clip = audio[int(a * SR):int(b * SR)]
+        text = asr.generate(clip, language=lang).text
+        if to_tw:
+            text = to_tw(text)
+        if text.strip():
+            al = aligner.generate(clip, text=text, language=lang)
+            words += [{"text": t["text"], "start": a + float(t["start"]), "end": a + float(t["end"])}
+                      for t in al.segments if t["text"].strip()]
+        mx.clear_cache()
+    return words
 
 
-def _voiced_gaps(wav: Path, words: list[dict]) -> list[tuple[float, float]]:
+def _read_audio(wav: Path):
+    """transcribe.py extracts 16 kHz mono s16le; silero's read_audio would need torchaudio."""
+    import wave
+
+    import numpy as np
+
+    with wave.open(str(wav)) as f:
+        pcm = np.frombuffer(f.readframes(f.getnframes()), dtype=np.int16)
+    return pcm.astype(np.float32) / 32768.0
+
+
+def _speech(audio) -> list[dict]:
+    import torch
+    from silero_vad import get_speech_timestamps, load_silero_vad
+
+    return get_speech_timestamps(torch.from_numpy(audio), load_silero_vad(), return_seconds=True)
+
+
+def _voiced_gaps(speech: list[dict], words: list[dict]) -> list[tuple[float, float]]:
     """Voiced spans not covered by any word, longer than GAP_MIN_S."""
-    from silero_vad import get_speech_timestamps, load_silero_vad, read_audio
-
-    speech = get_speech_timestamps(read_audio(str(wav)), load_silero_vad(), return_seconds=True)
     covered = sorted((w["start"], w["end"]) for w in words)
     gaps = []
     for seg in speech:
@@ -76,9 +130,14 @@ def _voiced_gaps(wav: Path, words: list[dict]) -> list[tuple[float, float]]:
 
 def transcribe_local(wav: Path, language: str | None = None) -> dict:
     engine = os.environ.get("VIDEO_USE_ASR_ENGINE", "whisper")
-    words = (_qwen3 if engine == "qwen3" else _whisper)(wav, language or "zh")
+    audio = _read_audio(wav)
+    speech = _speech(audio)
+    if engine == "qwen3":
+        words = _qwen3(audio, speech, language or "zh")
+    else:
+        words = _whisper(wav, language or "zh")
     events = [{"text": "(filler?)", "start": a, "end": b, "type": "audio_event", "speaker_id": SPEAKER}
-              for a, b in _voiced_gaps(wav, words)]
+              for a, b in _voiced_gaps(speech, words)]
     items = [{**w, "type": "word", "speaker_id": SPEAKER} for w in words] + events
     items.sort(key=lambda w: w["start"])
 
