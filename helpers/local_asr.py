@@ -13,7 +13,9 @@ Local Whisper tends to drop fillers, which this skill relies on. Two mitigations
   1. a filler-laden initial prompt (whisper engine);
   2. VAD gap tagging: voiced stretches (silero-vad) with no transcribed word longer
      than GAP_MIN_S become `audio_event` entries "(filler?)", so the editor still sees
-     them as cut candidates even when the ASR swallowed the word.
+     them as cut candidates even when the ASR swallowed the word. Whisper only:
+     Qwen3 keeps fillers itself, and its aligner's tight per-character spans make
+     VAD gaps land mid-word (處 (filler?) 理), so tagging there is pure noise.
 """
 
 from __future__ import annotations
@@ -136,8 +138,9 @@ def transcribe_local(wav: Path, language: str | None = None) -> dict:
         words = _qwen3(audio, speech, language or "zh")
     else:
         words = _whisper(wav, language or "zh")
+    gaps = [] if engine == "qwen3" else _voiced_gaps(speech, words)
     events = [{"text": "(filler?)", "start": a, "end": b, "type": "audio_event", "speaker_id": SPEAKER}
-              for a, b in _voiced_gaps(speech, words)]
+              for a, b in gaps]
     items = [{**w, "type": "word", "speaker_id": SPEAKER} for w in words] + events
     items.sort(key=lambda w: w["start"])
 
